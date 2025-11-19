@@ -80,20 +80,30 @@ Deno.serve(async (req: Request): Promise<Response> => {
     const {
       gitRepoUrl,
       canisterId,
-      buildCommand = "npm run build",
-      outputDir = "dist",
+      buildCommand,
+      outputDir,
       branch = "main",
+      dryRun = false,
     } = body;
 
+    const normalizedBuildCommand = typeof buildCommand === "string" ? buildCommand : "";
+    const normalizedOutputDir = typeof outputDir === "string" && outputDir.length > 0 ? outputDir : ".";
+
     console.log(`[GIT-DEPLOY] Validating request fields`);
-    if (!gitRepoUrl || !canisterId) {
+    if (!gitRepoUrl) {
       console.log(
-        `[GIT-DEPLOY] Missing required fields: gitRepoUrl=${gitRepoUrl}, canisterId=${canisterId}`
+        `[GIT-DEPLOY] Missing required field: gitRepoUrl`
       );
       return createErrorResponse(
         400,
-        "Missing required fields: gitRepoUrl and canisterId"
+        "Missing required field: gitRepoUrl"
       );
+    }
+    if (!dryRun && !canisterId) {
+      console.log(
+        `[GIT-DEPLOY] Missing required field: canisterId (not required for dryRun)`
+      );
+      return createErrorResponse(400, "Missing required field: canisterId");
     }
 
     console.log(`[GIT-DEPLOY] Validating git URL: ${gitRepoUrl}`);
@@ -102,42 +112,53 @@ Deno.serve(async (req: Request): Promise<Response> => {
       return createErrorResponse(400, "Invalid git repository URL");
     }
 
-    console.log(`[GIT-DEPLOY] Verifying canister ownership: ${canisterId}`);
-    const ownsCanister = await verifyCanisterOwnership(canisterId, user.id);
-    if (!ownsCanister) {
-      console.log(
-        `[GIT-DEPLOY] Canister ownership verification failed for: ${canisterId}`
-      );
-      return createErrorResponse(403, "Canister not found or access denied");
-    }
+    let deploymentId: string;
 
-    console.log(`[GIT-DEPLOY] Creating deployment record`);
-    const deployment = await createDeployment(
-      user.id,
-      canisterId,
-      buildCommand,
-      outputDir
-    );
-    console.log(`[GIT-DEPLOY] Deployment created: ${deployment.id}`);
+    if (!dryRun) {
+      console.log(`[GIT-DEPLOY] Verifying canister ownership: ${canisterId}`);
+      const ownsCanister = await verifyCanisterOwnership(canisterId, user.id);
+      if (!ownsCanister) {
+        console.log(
+          `[GIT-DEPLOY] Canister ownership verification failed for: ${canisterId}`
+        );
+        return createErrorResponse(403, "Canister not found or access denied");
+      }
+
+      console.log(`[GIT-DEPLOY] Creating deployment record`);
+      const deployment = await createDeployment(
+        user.id,
+        canisterId,
+        normalizedBuildCommand,
+        normalizedOutputDir
+      );
+      console.log(`[GIT-DEPLOY] Deployment created: ${deployment.id}`);
+      deploymentId = deployment.id;
+    } else {
+      deploymentId = crypto.randomUUID();
+      console.log(`[GIT-DEPLOY] Dry run enabled - using synthetic deploymentId: ${deploymentId}`);
+    }
 
     const externalWebhookUrl = `${externalSupabaseUrl}/functions/v1/deployment-webhook`;
     console.log(`[GIT-DEPLOY] Webhook URL: ${externalWebhookUrl}`);
 
-    console.log(`[GIT-DEPLOY] Updating deployment status to PENDING`);
-    await updateDeploymentStatus(deployment.id, "PENDING", undefined, {
-      source_git_repo: gitRepoUrl,
-      source_type: "git",
-      git_branch: branch,
-    });
+    if (!dryRun) {
+      console.log(`[GIT-DEPLOY] Updating deployment status to PENDING`);
+      await updateDeploymentStatus(deploymentId, "PENDING", undefined, {
+        source_git_repo: gitRepoUrl,
+        source_type: "git",
+        git_branch: branch,
+      });
+    }
 
     console.log(`[GIT-DEPLOY] Preparing build request`);
     const buildRequest: GitBuildServiceRequest = {
-      deploymentId: deployment.id,
+      deploymentId,
       gitRepoUrl,
-      buildCommand,
-      outputDir,
+      buildCommand: normalizedBuildCommand,
+      outputDir: normalizedOutputDir,
       webhookUrl: externalWebhookUrl,
       branch,
+      dryRun,
     };
     console.log(`[GIT-DEPLOY] Build request:`, buildRequest);
 
@@ -184,12 +205,17 @@ Deno.serve(async (req: Request): Promise<Response> => {
       const buildResult = await buildResponse.json();
       console.log(`[GIT-DEPLOY] Build result:`, buildResult);
 
+      if (dryRun) {
+        console.log(`[GIT-DEPLOY] Dry run enabled - skipping DB updates. Returning jobId.`);
+        return createSuccessResponse({ jobId: buildResult.jobId, dryRun: true });
+      }
+
       if (buildResult.jobId) {
         console.log(
           `[GIT-DEPLOY] Updating deployment status to BUILDING with job ID: ${buildResult.jobId}`
         );
         await updateDeploymentStatus(
-          deployment.id,
+          deploymentId,
           "BUILDING",
           "Build started",
           {
@@ -201,7 +227,7 @@ Deno.serve(async (req: Request): Promise<Response> => {
           `[GIT-DEPLOY] Updating deployment status to BUILDING without job ID`
         );
         await updateDeploymentStatus(
-          deployment.id,
+          deploymentId,
           "BUILDING",
           "Build started"
         );
@@ -217,19 +243,21 @@ Deno.serve(async (req: Request): Promise<Response> => {
           ? buildError.message
           : "Unknown build service error";
 
-      console.log(
-        `[GIT-DEPLOY] Updating deployment status to FAILED due to build service error`
-      );
-      await updateDeploymentStatus(
-        deployment.id,
-        "FAILED",
-        "Build service unavailable"
-      );
+      if (!dryRun) {
+        console.log(
+          `[GIT-DEPLOY] Updating deployment status to FAILED due to build service error`
+        );
+        await updateDeploymentStatus(
+          deploymentId,
+          "FAILED",
+          "Build service unavailable"
+        );
+      }
       return createErrorResponse(500, "Failed to start build process");
     }
 
     console.log(`[GIT-DEPLOY] Returning success response`);
-    return createSuccessResponse({ deploymentId: deployment.id });
+    return createSuccessResponse({ deploymentId });
   } catch (error) {
     console.error(`[GIT-DEPLOY] Upload deployment git error:`, error);
     console.error(

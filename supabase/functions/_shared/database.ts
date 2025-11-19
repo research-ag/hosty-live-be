@@ -11,8 +11,8 @@ export const supabase = createClient(supabaseUrl, supabaseServiceKey);
 export async function createDeployment(
   userId: string,
   canisterId: string,
-  buildCommand: string = "npm run build",
-  outputDir: string = "dist"
+  buildCommand: string = "",
+  outputDir: string = "."
 ): Promise<DeploymentRecord> {
   const { data, error } = await supabase
     .from("deployments")

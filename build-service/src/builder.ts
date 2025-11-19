@@ -16,6 +16,7 @@ export interface BuildRequest {
   buildCommand: string;
   outputDir: string;
   jobId: string;
+  dryRun?: boolean;
 }
 
 export interface GitBuildRequest {
@@ -25,6 +26,7 @@ export interface GitBuildRequest {
   outputDir: string;
   branch: string;
   jobId: string;
+  dryRun?: boolean;
 }
 
 export interface BuildResult {
@@ -36,7 +38,7 @@ export interface BuildResult {
 }
 
 export async function processDeployment(request: BuildRequest): Promise<void> {
-  const { deploymentId, sourceZipUrl, buildCommand, outputDir, jobId } =
+  const { deploymentId, sourceZipUrl, buildCommand, outputDir, jobId, dryRun } =
     request;
   const startTime = Date.now();
   let buildLogs = "";
@@ -141,120 +143,145 @@ export async function processDeployment(request: BuildRequest): Promise<void> {
       buildLogs += `No package.json found, skipping dependency installation\n`;
     }
 
-    // Install dependencies
-    if (await fileExists(actualPackageJsonPath)) {
-      buildLogs += `Installing dependencies with ${packageManager}\n`;
+    const normalizedOutputDir = (outputDir && outputDir.length > 0) ? outputDir : ".";
+    const shouldBuild = typeof buildCommand === "string" && buildCommand.trim().length > 0;
 
-      // Use proper CI/non-interactive flags for each package manager
-      const installCommand =
-        packageManager === "yarn"
-          ? "yarn install --frozen-lockfile --non-interactive"
-          : packageManager === "pnpm"
-          ? "pnpm install --frozen-lockfile --reporter=summary"
-          : "npm ci";
+    if (shouldBuild) {
+      // Install dependencies
+      if (await fileExists(actualPackageJsonPath)) {
+        buildLogs += `Installing dependencies with ${packageManager}\n`;
 
-      const { stdout: installStdout, stderr: installStderr } = await execAsync(
-        installCommand,
+        // Use proper CI/non-interactive flags for each package manager
+        const installCommand =
+          packageManager === "yarn"
+            ? "yarn install --frozen-lockfile --non-interactive"
+            : packageManager === "pnpm"
+              ? "pnpm install --frozen-lockfile --reporter=summary"
+              : "npm ci";
+
+        const { stdout: installStdout, stderr: installStderr } = await execAsync(
+          installCommand,
+          {
+            cwd: actualSourceDir,
+            timeout: 300000, // 5 minutes timeout
+            maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large outputs
+            env: {
+              ...process.env,
+              // Force non-interactive mode and disable progress bars
+              NODE_ENV: "development", // Ensure devDependencies are installed
+              YARN_SILENT: "false",
+              NPM_CONFIG_PROGRESS: "false",
+              NPM_CONFIG_SPIN: "false",
+            },
+          }
+        );
+
+        // Only log essential install info, not verbose output
+        if (installStdout.trim()) {
+          const summarizedOutput =
+            installStdout.length > 500
+              ? installStdout.substring(0, 500) +
+              `... (${installStdout.length} chars total)`
+              : installStdout;
+          buildLogs += `Install summary: ${summarizedOutput}\n`;
+        }
+        if (installStderr) buildLogs += `Install warnings: ${installStderr}\n`;
+
+        // Verify installation succeeded by checking if node_modules exists
+        const nodeModulesPath = join(actualSourceDir, "node_modules");
+        try {
+          await fs.access(nodeModulesPath);
+          buildLogs += `Dependencies installed successfully - node_modules found\n`;
+        } catch {
+          buildLogs += `Warning: node_modules directory not found after installation\n`;
+        }
+      }
+
+      // Run build command
+      buildLogs += `Running build command: ${buildCommand}\n`;
+      const { stdout: buildStdout, stderr: buildStderr } = await execAsync(
+        buildCommand,
         {
           cwd: actualSourceDir,
-          timeout: 300000, // 5 minutes timeout
+          timeout: 600000, // 10 minutes timeout
           maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large outputs
-          env: {
-            ...process.env,
-            // Force non-interactive mode and disable progress bars
-            NODE_ENV: "development", // Ensure devDependencies are installed
-            YARN_SILENT: "false",
-            NPM_CONFIG_PROGRESS: "false",
-            NPM_CONFIG_SPIN: "false",
-          },
         }
       );
 
-      // Only log essential install info, not verbose output
-      if (installStdout.trim()) {
-        const summarizedOutput =
-          installStdout.length > 500
-            ? installStdout.substring(0, 500) +
-              `... (${installStdout.length} chars total)`
-            : installStdout;
-        buildLogs += `Install summary: ${summarizedOutput}\n`;
-      }
-      if (installStderr) buildLogs += `Install warnings: ${installStderr}\n`;
+      buildLogs += `Build stdout: ${buildStdout}\n`;
+      if (buildStderr) buildLogs += `Build stderr: ${buildStderr}\n`;
+    }
 
-      // Verify installation succeeded by checking if node_modules exists
-      const nodeModulesPath = join(actualSourceDir, "node_modules");
+    if (!shouldBuild) {
+      buildLogs += `No build command provided, skipping dependency installation and build step\n`;
+    }
+
+    // Determine output path
+    const outputPath = normalizedOutputDir === "." ? actualSourceDir : join(actualSourceDir, normalizedOutputDir);
+
+    // Check if output directory exists when not using root
+    if (normalizedOutputDir !== ".") {
       try {
-        await fs.access(nodeModulesPath);
-        buildLogs += `Dependencies installed successfully - node_modules found\n`;
+        await fs.access(outputPath);
+        buildLogs += `Output directory found: ${outputPath}\n`;
       } catch {
-        buildLogs += `Warning: node_modules directory not found after installation\n`;
+        // List available directories to help debug
+        buildLogs += `Output directory '${outputDir}' not found after build\n`;
+        try {
+          const files = await fs.readdir(actualSourceDir, {
+            withFileTypes: true,
+          });
+          const dirs = files.filter((f) => f.isDirectory()).map((f) => f.name);
+          buildLogs += `Available directories in source: ${dirs.join(", ")}\n`;
+
+          // Check for common output directory names
+          const commonOutputDirs = [
+            "dist",
+            "build",
+            "out",
+            "public",
+            ".next",
+            "_site",
+          ];
+          const foundOutputDirs = dirs.filter((dir) =>
+            commonOutputDirs.includes(dir)
+          );
+          if (foundOutputDirs.length > 0) {
+            buildLogs += `Possible output directories found: ${foundOutputDirs.join(
+              ", "
+            )}\n`;
+          }
+        } catch (listError) {
+          buildLogs += `Failed to list source directories: ${listError}\n`;
+        }
+        throw new Error(
+          `Output directory '${outputDir}' not found after build. Check build logs for available directories.`
+        );
       }
     }
 
-    // Run build command
-    buildLogs += `Running build command: ${buildCommand}\n`;
-    const { stdout: buildStdout, stderr: buildStderr } = await execAsync(
-      buildCommand,
-      {
-        cwd: actualSourceDir,
-        timeout: 600000, // 10 minutes timeout
-        maxBuffer: 10 * 1024 * 1024, // 10MB buffer for large outputs
-      }
-    );
-
-    buildLogs += `Build stdout: ${buildStdout}\n`;
-    if (buildStderr) buildLogs += `Build stderr: ${buildStderr}\n`;
-
-    // Check if output directory exists
-    const outputPath = join(actualSourceDir, outputDir);
-    try {
-      await fs.access(outputPath);
-      buildLogs += `Output directory found: ${outputPath}\n`;
-    } catch {
-      // List available directories to help debug
-      buildLogs += `Output directory '${outputDir}' not found after build\n`;
-      try {
-        const files = await fs.readdir(actualSourceDir, {
-          withFileTypes: true,
-        });
-        const dirs = files.filter((f) => f.isDirectory()).map((f) => f.name);
-        buildLogs += `Available directories in source: ${dirs.join(", ")}\n`;
-
-        // Check for common output directory names
-        const commonOutputDirs = [
-          "dist",
-          "build",
-          "out",
-          "public",
-          ".next",
-          "_site",
-        ];
-        const foundOutputDirs = dirs.filter((dir) =>
-          commonOutputDirs.includes(dir)
-        );
-        if (foundOutputDirs.length > 0) {
-          buildLogs += `Possible output directories found: ${foundOutputDirs.join(
-            ", "
-          )}\n`;
-        }
-      } catch (listError) {
-        buildLogs += `Failed to list source directories: ${listError}\n`;
-      }
-      throw new Error(
-        `Output directory '${outputDir}' not found after build. Check build logs for available directories.`
-      );
+    // Verify index.html exists at the root of the output directory
+    const hasIndex = await hasIndexHtml(outputPath);
+    if (!hasIndex) {
+      throw new Error("index.html not found at the root of the build output directory");
     }
 
     const duration = Date.now() - startTime;
     buildLogs += `Build completed in ${duration}ms\n`;
 
-    // Deploy to IC directly from local files (no need for Supabase Storage!)
-    await deployToInternetComputer(
-      deploymentId,
-      outputPath,
-      buildLogs,
-      duration
-    );
+    // If dryRun, skip deployment to IC
+    if (dryRun) {
+      buildLogs += `Dry run enabled: skipping deployment to IC. Verified index.html exists.\n`;
+      console.log(`[ZIP-BUILD][DRY-RUN] Build verified for ${deploymentId} at ${outputPath}`);
+    } else {
+      // Deploy to IC directly from local files (no need for Supabase Storage!)
+      await deployToInternetComputer(
+        deploymentId,
+        outputPath,
+        buildLogs,
+        duration
+      );
+    }
 
     // Cleanup (skip in local development for debugging)
     if (!isLocal) {
@@ -289,22 +316,24 @@ export async function processDeployment(request: BuildRequest): Promise<void> {
       error instanceof Error ? error.stack : "No stack"
     );
 
-    // Update database directly instead of using webhook
-    try {
-      await updateDeploymentStatusDirect(
-        deploymentId,
-        "FAILED",
-        userFriendlyError,
-        {
-          build_logs: buildLogs,
-          duration_ms: duration,
-        }
-      );
-    } catch (updateError) {
-      console.error(
-        `[ZIP-BUILD] Failed to update deployment status:`,
-        updateError
-      );
+    // Update database directly instead of using webhook (skip on dry run)
+    if (!dryRun) {
+      try {
+        await updateDeploymentStatusDirect(
+          deploymentId,
+          "FAILED",
+          userFriendlyError,
+          {
+            build_logs: buildLogs,
+            duration_ms: duration,
+          }
+        );
+      } catch (updateError) {
+        console.error(
+          `[ZIP-BUILD] Failed to update deployment status:`,
+          updateError
+        );
+      }
     }
   }
 }
@@ -312,7 +341,7 @@ export async function processDeployment(request: BuildRequest): Promise<void> {
 export async function processGitDeployment(
   request: GitBuildRequest
 ): Promise<void> {
-  const { deploymentId, gitRepoUrl, buildCommand, outputDir, branch, jobId } =
+  const { deploymentId, gitRepoUrl, buildCommand, outputDir, branch, jobId, dryRun } =
     request;
   const startTime = Date.now();
   let buildLogs = "";
@@ -339,11 +368,13 @@ export async function processGitDeployment(
     buildLogs += `Cloning git repository: ${gitRepoUrl}\n`;
     buildLogs += `Branch: ${branch}\n`;
 
-    await updateDeploymentStatusDirect(
-      deploymentId,
-      "BUILDING",
-      "Cloning repository"
-    );
+    if (!dryRun) {
+      await updateDeploymentStatusDirect(
+        deploymentId,
+        "BUILDING",
+        "Cloning repository"
+      );
+    }
 
     const cloneCommand = `git clone --depth 1 --branch ${branch} ${gitRepoUrl} ${sourceDir}`;
     const { stdout: cloneStdout, stderr: cloneStderr } = await execAsync(
@@ -374,15 +405,17 @@ export async function processGitDeployment(
       packageManager === "yarn"
         ? "yarn install"
         : packageManager === "pnpm"
-        ? "pnpm install"
-        : "npm install";
+          ? "pnpm install"
+          : "npm install";
 
     buildLogs += `Running install command: ${installCommand}\n`;
-    await updateDeploymentStatusDirect(
-      deploymentId,
-      "BUILDING",
-      "Installing dependencies"
-    );
+    if (!dryRun) {
+      await updateDeploymentStatusDirect(
+        deploymentId,
+        "BUILDING",
+        "Installing dependencies"
+      );
+    }
 
     const { stdout: installStdout, stderr: installStderr } = await execAsync(
       installCommand,
@@ -398,11 +431,13 @@ export async function processGitDeployment(
     }
 
     buildLogs += `Running build command: ${buildCommand}\n`;
-    await updateDeploymentStatusDirect(
-      deploymentId,
-      "BUILDING",
-      "Building project"
-    );
+    if (!dryRun) {
+      await updateDeploymentStatusDirect(
+        deploymentId,
+        "BUILDING",
+        "Building project"
+      );
+    }
 
     const { stdout: buildStdout, stderr: buildStderr } = await execAsync(
       buildCommand,
@@ -417,52 +452,65 @@ export async function processGitDeployment(
       buildLogs += `Build stderr: ${buildStderr}\n`;
     }
 
-    const outputPath = join(actualSourceDir, outputDir);
-    try {
-      await fs.access(outputPath);
-      buildLogs += `Output directory found: ${outputPath}\n`;
-    } catch {
-      buildLogs += `Output directory '${outputDir}' not found after build\n`;
+    const outputPath = outputDir && outputDir.length > 0 ? join(actualSourceDir, outputDir) : actualSourceDir;
+    if (outputDir && outputDir !== ".") {
       try {
-        const files = await fs.readdir(actualSourceDir, {
-          withFileTypes: true,
-        });
-        const dirs = files.filter((f) => f.isDirectory()).map((f) => f.name);
-        buildLogs += `Available directories in source: ${dirs.join(", ")}\n`;
+        await fs.access(outputPath);
+        buildLogs += `Output directory found: ${outputPath}\n`;
+      } catch {
+        buildLogs += `Output directory '${outputDir}' not found after build\n`;
+        try {
+          const files = await fs.readdir(actualSourceDir, {
+            withFileTypes: true,
+          });
+          const dirs = files.filter((f) => f.isDirectory()).map((f) => f.name);
+          buildLogs += `Available directories in source: ${dirs.join(", ")}\n`;
 
-        const commonOutputDirs = [
-          "dist",
-          "build",
-          "out",
-          "public",
-          ".next",
-          "_site",
-        ];
-        const foundOutputDirs = dirs.filter((dir) =>
-          commonOutputDirs.includes(dir)
-        );
-        if (foundOutputDirs.length > 0) {
-          buildLogs += `Possible output directories found: ${foundOutputDirs.join(
-            ", "
-          )}\n`;
+          const commonOutputDirs = [
+            "dist",
+            "build",
+            "out",
+            "public",
+            ".next",
+            "_site",
+          ];
+          const foundOutputDirs = dirs.filter((dir) =>
+            commonOutputDirs.includes(dir)
+          );
+          if (foundOutputDirs.length > 0) {
+            buildLogs += `Possible output directories found: ${foundOutputDirs.join(
+              ", "
+            )}\n`;
+          }
+        } catch (listError) {
+          buildLogs += `Failed to list source directories: ${listError}\n`;
         }
-      } catch (listError) {
-        buildLogs += `Failed to list source directories: ${listError}\n`;
+        throw new Error(
+          `Output directory '${outputDir}' not found after build. Check build logs for available directories.`
+        );
       }
-      throw new Error(
-        `Output directory '${outputDir}' not found after build. Check build logs for available directories.`
-      );
+    }
+
+    // Verify index.html exists
+    const hasIndex = await hasIndexHtml(outputPath);
+    if (!hasIndex) {
+      throw new Error("index.html not found in the build output directory");
     }
 
     const duration = Date.now() - startTime;
     buildLogs += `Build completed in ${duration}ms\n`;
 
-    await deployToInternetComputer(
-      deploymentId,
-      outputPath,
-      buildLogs,
-      duration
-    );
+    if (dryRun) {
+      buildLogs += `Dry run enabled: skipping deployment to IC. Verified index.html exists.\n`;
+      console.log(`[GIT-BUILD][DRY-RUN] Build verified for ${deploymentId} at ${outputPath}`);
+    } else {
+      await deployToInternetComputer(
+        deploymentId,
+        outputPath,
+        buildLogs,
+        duration
+      );
+    }
 
     if (!isLocal) {
       await fs.rm(tempDir, { recursive: true, force: true });
@@ -490,21 +538,23 @@ export async function processGitDeployment(
 
     buildLogs += `Build failed: ${errorMessage}\n`;
 
-    try {
-      await updateDeploymentStatusDirect(
-        deploymentId,
-        "FAILED",
-        userFriendlyError,
-        {
-          build_logs: buildLogs,
-          duration_ms: Date.now() - startTime,
-        }
-      );
-    } catch (updateError) {
-      console.error(
-        `[GIT-BUILD] Failed to update deployment status:`,
-        updateError
-      );
+    if (!dryRun) {
+      try {
+        await updateDeploymentStatusDirect(
+          deploymentId,
+          "FAILED",
+          userFriendlyError,
+          {
+            build_logs: buildLogs,
+            duration_ms: Date.now() - startTime,
+          }
+        );
+      } catch (updateError) {
+        console.error(
+          `[GIT-BUILD] Failed to update deployment status:`,
+          updateError
+        );
+      }
     }
   }
 }
@@ -547,6 +597,16 @@ async function extractZip(zipPath: string, extractDir: string): Promise<void> {
 }
 
 // Removed sendWebhook function - no longer needed since we handle everything directly
+
+async function hasIndexHtml(dir: string): Promise<boolean> {
+  try {
+    const indexPath = join(dir, "index.html");
+    await fs.access(indexPath);
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 async function fileExists(path: string): Promise<boolean> {
   try {
