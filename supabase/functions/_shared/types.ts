@@ -45,6 +45,7 @@ export interface BuildServiceRequest {
   buildCommand: string;
   outputDir: string;
   webhookUrl: string;
+  dryRun?: boolean;
 }
 
 export interface GitBuildServiceRequest {
@@ -54,6 +55,7 @@ export interface GitBuildServiceRequest {
   outputDir: string;
   webhookUrl: string;
   branch?: string;
+  dryRun?: boolean;
 }
 
 export interface WebhookPayload {

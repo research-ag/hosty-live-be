@@ -19,16 +19,21 @@ app.get("/health", (req, res) => {
 // Build endpoint
 app.post("/build", async (req, res) => {
   try {
-    const { deploymentId, sourceZipUrl, buildCommand, outputDir } = req.body;
+    const { deploymentId, sourceZipUrl, buildCommand, outputDir, dryRun } = req.body;
 
     // Validate required fields
-    if (!deploymentId || !sourceZipUrl || !buildCommand || !outputDir) {
+    if (!deploymentId || !sourceZipUrl) {
       return res.status(400).json({
         success: false,
-        error:
-          "Missing required fields: deploymentId, sourceZipUrl, buildCommand, outputDir",
+        error: "Missing required fields: deploymentId, sourceZipUrl",
       });
     }
+
+    // Normalize optional fields
+    const normalizedBuildCommand =
+      typeof buildCommand === "string" ? buildCommand : "";
+    const normalizedOutputDir =
+      typeof outputDir === "string" && outputDir.length > 0 ? outputDir : ".";
 
     // Validate authorization
     const authHeader = req.headers.authorization;
@@ -55,9 +60,10 @@ app.post("/build", async (req, res) => {
     processDeployment({
       deploymentId,
       sourceZipUrl,
-      buildCommand,
-      outputDir,
+      buildCommand: normalizedBuildCommand,
+      outputDir: normalizedOutputDir,
       jobId,
+      dryRun: !!dryRun,
     }).catch((error) => {
       console.error(
         `[SERVER] Build process error for deployment ${deploymentId}:`,
@@ -87,16 +93,20 @@ app.post("/build", async (req, res) => {
 // Git build endpoint
 app.post("/build-git", async (req, res) => {
   try {
-    const { deploymentId, gitRepoUrl, buildCommand, outputDir, branch } =
+    const { deploymentId, gitRepoUrl, buildCommand, outputDir, branch, dryRun } =
       req.body;
 
-    if (!deploymentId || !gitRepoUrl || !buildCommand || !outputDir) {
+    if (!deploymentId || !gitRepoUrl) {
       return res.status(400).json({
         success: false,
-        error:
-          "Missing required fields: deploymentId, gitRepoUrl, buildCommand, outputDir",
+        error: "Missing required fields: deploymentId, gitRepoUrl",
       });
     }
+
+    const normalizedBuildCommand =
+      typeof buildCommand === "string" ? buildCommand : "";
+    const normalizedOutputDir =
+      typeof outputDir === "string" && outputDir.length > 0 ? outputDir : ".";
 
     const authHeader = req.headers.authorization;
     const expectedToken = process.env.BUILD_SERVICE_TOKEN || "default-token";
@@ -117,10 +127,11 @@ app.post("/build-git", async (req, res) => {
     processGitDeployment({
       deploymentId,
       gitRepoUrl,
-      buildCommand,
-      outputDir,
+      buildCommand: normalizedBuildCommand,
+      outputDir: normalizedOutputDir,
       branch: branch || "main",
       jobId,
+      dryRun: !!dryRun,
     }).catch((error) => {
       console.error(
         `[SERVER] Git build process error for deployment ${deploymentId}:`,
